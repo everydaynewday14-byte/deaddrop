@@ -1,0 +1,6 @@
+client_secret.json
+oauth_PRIVATE.json
+.env
+PROJECT_STATE.md
+SESSION_LOG.md
+__pycache__/

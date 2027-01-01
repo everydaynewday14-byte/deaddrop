@@ -21,6 +21,7 @@ import anyio
 import psycopg
 from fastapi import FastAPI, Request, Response
 from google.oauth2 import service_account
+from google.oauth2.credentials import Credentials as UserCredentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseDownload, MediaIoBaseUpload
 from mcp.server.fastmcp import FastMCP
@@ -37,10 +38,21 @@ if (
 SOURCE_DIGEST = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 STATE_FILE_ID = os.environ["STATE_FILE_ID"].strip()
 LOG_FILE_ID = os.environ["LOG_FILE_ID"].strip()
-SERVICE_ACCOUNT_INFO = json.loads(os.environ["GOOGLE_SERVICE_ACCOUNT_JSON"])
+OAUTH = {
+    key: os.environ.get(f"GOOGLE_OAUTH_{key.upper()}", "").strip()
+    for key in ("client_id", "client_secret", "refresh_token")
+}
+if any(OAUTH.values()) and not all(OAUTH.values()):
+    raise RuntimeError("Set all three GOOGLE_OAUTH_* variables or none")
+USE_OAUTH = all(OAUTH.values())
+SERVICE_ACCOUNT_INFO = (
+    None if USE_OAUTH else json.loads(os.environ["GOOGLE_SERVICE_ACCOUNT_JSON"])
+)
 if not STATE_FILE_ID or not LOG_FILE_ID or STATE_FILE_ID == LOG_FILE_ID:
     raise RuntimeError("Use two distinct file IDs")
 SCOPES = ["https://www.googleapis.com/auth/drive"]
+# drive.file only reaches files this OAuth client created or was explicitly given.
+OAUTH_SCOPES = ["https://www.googleapis.com/auth/drive.file"]
 
 # --- Security config (fail-closed defaults) ---
 
@@ -81,7 +93,7 @@ BACKUPS = {
 LOCK_DATABASE_URL = os.environ.get("LOCK_DATABASE_URL", "").strip()
 WRITE_MODE = os.getenv("WRITE_MODE", "postgres" if LOCK_DATABASE_URL else "single").strip().lower()
 if CODE_ROOT_FOLDER_ID and WORKER_FILE_ID:
-    raise RuntimeError("Choose either a Shared Drive code root or a worker file")
+    raise RuntimeError("Choose either a code root folder or a worker file")
 if any(BACKUPS.values()) and (not all(BACKUPS.values()) or BACKUP_FOLDER_ID):
     raise RuntimeError("Use two backup files or one backup folder")
 _ids = [
@@ -231,6 +243,14 @@ def _entries(text):
 
 
 def get_drive_service():
+    if USE_OAUTH:
+        creds = UserCredentials(
+            token=None,
+            token_uri="https://oauth2.googleapis.com/token",
+            scopes=OAUTH_SCOPES,
+            **OAUTH,
+        )
+        return build("drive", "v3", credentials=creds, cache_discovery=False)
     creds = service_account.Credentials.from_service_account_info(
         SERVICE_ACCOUNT_INFO, scopes=SCOPES
     )
@@ -507,7 +527,7 @@ def _safe_filename(value: str) -> str:
 
 def _root(service, folder_id=CODE_ROOT_FOLDER_ID):
     if not re.fullmatch(r"[a-zA-Z0-9_-]{10,200}", folder_id):
-        raise RuntimeError("Configure a Shared Drive folder ID")
+        raise RuntimeError("Configure a Drive folder ID")
     meta = (
         service.files()
         .get(
@@ -518,19 +538,21 @@ def _root(service, folder_id=CODE_ROOT_FOLDER_ID):
         .execute()
     )
     if (
-        not meta.get("driveId")
+        # A service account cannot own new files, so it still needs a Shared Drive.
+        not (USE_OAUTH or meta.get("driveId"))
         or meta.get("trashed")
         or meta.get("mimeType") != FOLDER
         or not meta.get("capabilities", {}).get("canAddChildren")
     ):
-        raise RuntimeError("Expected a writable Shared Drive folder")
-    return folder_id, meta["driveId"]
+        raise RuntimeError("Expected a writable Drive folder")
+    return folder_id, meta.get("driveId")
 
 
 def _children(service, parent, drive, name=""):
     query = f"'{parent}' in parents and trashed=false"
     if name:
         query += f" and name='{name}'"
+    scope = {"corpora": "drive", "driveId": drive} if drive else {}
     token = None
     while True:
         page = (
@@ -541,8 +563,7 @@ def _children(service, parent, drive, name=""):
                 pageToken=token,
                 supportsAllDrives=True,
                 includeItemsFromAllDrives=True,
-                corpora="drive",
-                driveId=drive,
+                **scope,
                 fields="nextPageToken,incompleteSearch,files(id,name,mimeType,size)",
             )
             .execute()
@@ -759,7 +780,8 @@ def _check_storage(service):
         else "previous"
         if all(BACKUPS.values())
         else "drive_revisions_only",
-        "workers": "shared_drive"
+        "auth": "oauth" if USE_OAUTH else "service_account",
+        "workers": "drive_folder"
         if CODE_ROOT_FOLDER_ID
         else "owner_file"
         if WORKER_FILE_ID

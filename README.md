@@ -95,3 +95,11 @@ Render's free service sleeps after 15 idle minutes. A check every 5 minutes prev
 Apache License 2.0. See `LICENSE` and `NOTICE`. If you redistribute or build on this, keep the attribution in `NOTICE`.
 
 To cite: everydaynewday, *SUPERCLAUDE*, 2026.
+
+## OAuth mode (personal Google accounts)
+
+Code artifacts as real files in ordinary Drive folders need OAuth. Publish your Google app
+("In production"), create a Desktop OAuth client, run `oauth_setup.py` locally, and copy the
+six values from `oauth_PRIVATE.json` into your host's environment. Remove `WORKER_FILE_ID`
+and any backup file or folder IDs that point at service-account files. Never commit
+`client_secret.json` or `oauth_PRIVATE.json`.
